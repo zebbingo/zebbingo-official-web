@@ -1,0 +1,108 @@
+name: Issue attributes
+on:
+  issues:
+    types: [opened, reopened]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Issue number to recheck
+        required: true
+        type: string
+permissions:
+  contents: read
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: issue-attributes-${{ github.repository }}-${{ github.event.issue.number || inputs.issue_number }}
+      cancel-in-progress: false
+    steps:
+      - name: Allow creation-time field reconciliation
+        if: github.event_name == 'issues'
+        run: sleep 30
+      - name: Read fields and reconcile reminder
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+        run: |
+          python3 - <<'PYTHON'
+          """Report missing native Issue attributes without guessing their values."""
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          MARKER = "<!-- issue-attributes-check:v1 -->"
+          API = "2026-03-10"
+
+
+          def request(method, path, payload=None, paginate=False):
+              command = ["gh", "api", "--method", method, "-H", f"X-GitHub-Api-Version: {API}", path]
+              if paginate:
+                  command += ["--paginate", "--slurp"]
+              if payload is not None:
+                  command += ["--input", "-"]
+              result = subprocess.run(command, input=json.dumps(payload) if payload is not None else None,
+                                      text=True, capture_output=True, timeout=30, check=True)
+              data = json.loads(result.stdout)
+              return [item for page in data for item in page] if paginate else data
+
+
+          def missing_fields(issue, values):
+              if issue.get("pull_request") is not None or not isinstance(issue.get("number"), int):
+                  raise ValueError("Expected an Issue")
+              missing = []
+              if not (issue.get("type") or {}).get("name"):
+                  missing.append("Type")
+              fields = {item["issue_field_name"]: item.get("value") for item in values}
+              for name in ("Priority", "Source", "Reported by"):
+                  if fields.get(name) in (None, ""):
+                      missing.append(name)
+              return missing
+
+
+          def reconcile(repo, number):
+              path = f"repos/{repo}/issues/{number}"
+              issue = request("GET", path)
+              if issue.get("number") != number:
+                  raise ValueError("Issue number mismatch")
+              values = request("GET", f"{path}/issue-field-values?per_page=100", paginate=True)
+              missing = missing_fields(issue, values)
+              comments = request("GET", f"{path}/comments?per_page=100", paginate=True)
+              own = [c for c in comments if c.get("user", {}).get("login") == "github-actions[bot]"
+                     and MARKER in (c.get("body") or "")]
+              if len(own) > 1:
+                  raise ValueError("Multiple bot reminders; manual reconciliation required")
+              if missing:
+                  body = (f"{MARKER}\nIssue 属性待核对：**{', '.join(missing)}**。"
+                          "请检查 Issue 的原生属性，"
+                          "补齐已知值；Source 或 Reported by 无法确定时可留空。"
+                          "此提醒不判断字段值是否正确，也不自动分配负责人。\n\n"
+                          "补齐后可在 Actions 中运行 Issue attributes workflow 并指定 Issue 编号复查。")
+              else:
+                  body = f"{MARKER}\n最近一次检查已看到 Type、Priority、Source 和 Reported by；字段值的准确性仍需人工核对。"
+              if own and own[0].get("body") != body:
+                  request("PATCH", f"repos/{repo}/issues/comments/{own[0]['id']}", {"body": body})
+              elif missing and not own:
+                  request("POST", f"{path}/comments", {"body": body})
+              print("Missing fields: " + (", ".join(missing) if missing else "none"))
+
+
+          def main():
+              repo = os.environ["GITHUB_REPOSITORY"]
+              number = int(os.environ["ISSUE_NUMBER"])
+              if not re.fullmatch(r"zebbingo/[A-Za-z0-9_.-]+", repo) or number < 1:
+                  raise ValueError("Invalid target")
+              reconcile(repo, number)
+
+
+          if __name__ == "__main__":
+              try:
+                  main()
+              except (KeyError, ValueError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+                  print(f"Issue attribute check failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+                  sys.exit(1)
+          PYTHON
